@@ -431,6 +431,33 @@ fn two_people_edit_one_document_and_send_it_for_approval() {
         assert_eq!(200, status, "{name}: {review}");
         let rid = review["id"].as_str().unwrap().to_string();
         let (_, waiting) = call(&client, &olena, "GET", "/docs/reviews/mine", None, false);
+        // Today (core's start page): her turn to approve; Ana's open
+        // comment; the document Marek edited.
+        let (_, today) = call(&client, &olena, "GET", "/today", None, false);
+        assert_eq!(
+            json!("approval"),
+            today["needs"][0]["kind"],
+            "{name}: {today}"
+        );
+        assert_eq!(
+            json!("Flood response plan 2026"),
+            today["needs"][0]["title"],
+            "{name}: {today}"
+        );
+        assert_eq!(
+            json!(format!("/docs?review={rid}")),
+            today["needs"][0]["path"],
+            "{name}: {today}"
+        );
+        let (_, anas) = call(&client, &ana, "GET", "/today", None, false);
+        let comments: Vec<&Value> = anas["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "comments")
+            .collect();
+        assert_eq!(1, comments.len(), "{name}: {anas}");
+        assert_eq!(json!(1), comments[0]["count"], "{name}: {anas}");
         assert_eq!(
             json!("Flood response plan 2026"),
             waiting["waiting"][0]["name"],

@@ -8,6 +8,7 @@ pub mod guard;
 pub mod pdf;
 pub mod review;
 pub mod store;
+pub mod today;
 pub mod ttf;
 
 use std::sync::Arc;
@@ -134,6 +135,15 @@ impl App for Docs {
 
     fn migrations(&self) -> &'static [Migration] {
         store::MIGRATIONS
+    }
+
+    fn today<'a>(
+        &'a self,
+        instance: &'a Instance,
+        user: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<ortus_core::today::Today, String>> {
+        Box::pin(today::today(instance, user, now))
     }
 
     fn routes(&self) -> Vec<ortus_core::api::Route> {

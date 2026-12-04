@@ -40,7 +40,7 @@ async fn user_by_email(
     .ok_or_else(|| ApiError::bad_request(format!("{email} is not a colleague.")))
 }
 
-async fn name_of(instance: &Instance, user: &str) -> String {
+pub(crate) async fn name_of(instance: &Instance, user: &str) -> String {
     ortus_core::auth::accounts::by_id(instance.store.as_ref(), user)
         .await
         .ok()

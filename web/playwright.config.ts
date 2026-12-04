@@ -23,6 +23,8 @@ export default defineConfig({
         ORTUS_DATA_DIR: "test-results/data",
         ORTUS_SETUP_TOKEN: "e2e-setup-token",
         ORTUS_PUBLIC_URL: `http://localhost:${port}`,
+        // Core switches tasks, approvals and records off unless asked.
+        ORTUS_APPS_OFF: "none",
       },
       url: `http://127.0.0.1:${port}/api/v1/health`,
       reuseExistingServer: false,
