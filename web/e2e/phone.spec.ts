@@ -39,7 +39,7 @@ test("docs on a phone: the list, the editor with its comments, the review", asyn
   await page.keyboard.type("Route A runs along the ring road to the stadium car park.");
   await page.keyboard.press("Enter");
   // A table: it scrolls inside its own box if it must.
-  await editor.getByRole("toolbar").getByRole("button", { name: en.table, exact: true }).click();
+  await editor.getByRole("toolbar").getByRole("button", { name: en.insertTable, exact: true }).click();
   for (const cell of ["Route", "Starts at", "Ends at", "A", "Riverside school", "Stadium car park", "B", "Old town square", "Hill district clinic"]) {
     await page.keyboard.type(cell);
     await page.keyboard.press("Tab");
@@ -64,12 +64,20 @@ test("docs on a phone: the list, the editor with its comments, the review", asyn
   await editor.getByRole("complementary", { name: en.notes }).getByRole("button", { name: en.back, exact: true }).click();
   await expect(editor.locator(".page")).toBeVisible();
   await expect(editor.getByRole("region", { name: /Comment by/ })).toBeHidden();
-  await editor.getByRole("toolbar").getByRole("button", { name: /Comments and suggestions \(1\)/ }).click();
+  await editor.locator("header").getByRole("button", { name: /Comments and suggestions \(1\)/ }).click();
   await expect(editor.getByRole("region", { name: /Comment by/ })).toBeVisible();
   await editor.getByRole("complementary", { name: en.notes }).getByRole("button", { name: en.back, exact: true }).click();
 
   // Sent for approval: the dialog fits.
-  await editor.getByRole("button", { name: en.sendForApproval }).click();
+  // The More menu fits the screen too.
+  await editor.getByRole("toolbar").getByRole("button", { name: en.more }).click();
+  const menu = editor.getByRole("menu", { name: en.more });
+  await expect(menu.getByRole("menuitem", { name: en.sendForApproval })).toBeVisible();
+  const box = (await menu.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(390);
+  await fits(page, editor);
+  await menu.getByRole("menuitem", { name: en.sendForApproval }).click();
   const dialog = editor.getByRole("dialog", { name: en.sendForApproval });
   await dialog.getByLabel("Reviewer 1", { exact: true }).fill("olena@ministry.example");
   await dialog.getByLabel("What reviewer 1 does").fill("Route check");

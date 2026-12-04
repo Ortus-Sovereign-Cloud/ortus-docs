@@ -159,6 +159,37 @@ impl App for DevDrive {
         let drive: Arc<dyn Drive> = self.0.clone();
         services.provide("drive", drive);
     }
+    fn routes(&self) -> Vec<ortus_core::api::Route> {
+        vec![ortus_core::api::Route {
+            method: ortus_core::api::Method::Get,
+            path: "/drive/items/:item",
+            id: "driveItem",
+            tag: "drive",
+            summary: "One file (the stand-in: every document is in one folder).",
+            access: ortus_core::auth::Access::Signed,
+            response: || serde_json::json!({"type": "object"}),
+            handler: stand_in_item,
+        }]
+    }
+}
+
+/// A document as the real drive describes it, with the folder it is in:
+/// the editor's way back to that folder.
+fn stand_in_item(
+    request: rust_web_server::prelude::Request,
+    params: rust_web_server::prelude::PathParams,
+    _: rust_web_server::prelude::ConnectionInfo,
+    _: Arc<Instance>,
+) -> BoxFuture<'static, rust_web_server::prelude::Response> {
+    let id = params.get("item").unwrap_or_default().to_string();
+    Box::pin(async move {
+        ortus_core::api::answer(
+            &request,
+            Ok::<_, ortus_core::api::ApiError>(ortus_core::api::ok(
+                &serde_json::json!({ "id": id, "parent": "plans" }),
+            )),
+        )
+    })
 }
 
 #[tokio::main]

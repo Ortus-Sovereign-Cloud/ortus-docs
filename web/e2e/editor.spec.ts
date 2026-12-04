@@ -81,7 +81,9 @@ test("a comment on a passage", async ({ page }) => {
 test("sent for approval, reviewed, approved", async ({ page }) => {
   await page.goto(address);
   await expect(editor(page).locator(".ProseMirror")).toContainText("shelter");
-  await editor(page).getByRole("button", { name: en.sendForApproval }).click();
+  // Sending for approval is in the toolbar's More menu.
+  await editor(page).getByRole("toolbar").getByRole("button", { name: en.more }).click();
+  await editor(page).getByRole("menuitem", { name: en.sendForApproval }).click();
   const dialog = editor(page).getByRole("dialog", { name: en.sendForApproval });
   await dialog.getByLabel("Reviewer 1", { exact: true }).fill("olena@ministry.example");
   await dialog.getByLabel("What reviewer 1 does").fill("Logistics review");

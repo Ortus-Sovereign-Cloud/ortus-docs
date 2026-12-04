@@ -1,9 +1,11 @@
-// The editor (board WebDocEditor): the page shared live with everyone in
-// it (their cursors, their changes), editing or suggesting, comments on
-// a passage, the suggestions to accept or reject, sending for approval.
+// The editor (board DocEditor): the page shared live with everyone in
+// it (their cursors, their changes, who is editing and who is viewing),
+// editing or suggesting, comments on a passage, the suggestions to
+// accept or reject, named versions, sending for approval.
 import { ApiError, LitElement, LocalizeController, call, controls, css, customElement, html, nothing, property, query, state } from "ortus-kit";
 import { baseKeymap, setBlockType, toggleMark } from "prosemirror-commands";
 import { keymap } from "prosemirror-keymap";
+import { liftListItem, sinkListItem, splitListItem, wrapInList } from "prosemirror-schema-list";
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
 import { addRowAfter, columnResizing, goToNextCell, tableEditing } from "prosemirror-tables";
 import { EditorView } from "prosemirror-view";
@@ -26,7 +28,16 @@ interface Comment {
   at: number;
 }
 
+/** A named version: the document as it was when someone named it. */
+interface Version {
+  n: number;
+  name: string | null;
+  by: string | null;
+  at: number;
+}
+
 type Mode = "editing" | "suggesting" | "viewing";
+type Command = (state: EditorState, dispatch?: (tr: Transaction) => void) => boolean;
 
 // y-prosemirror asks the editor's root for a range; the editor lives in a
 // shadow root, which has none of its own: the document's serves.
@@ -51,6 +62,48 @@ function ago(ms: number, lang: string): string {
   return new Intl.RelativeTimeFormat(lang, { numeric: "auto" }).format(-Math.max(0, minutes), "minute");
 }
 
+/** When a comment was written: the time today, "yesterday", else the day. */
+function when(ms: number, lang: string): string {
+  const today = new Date(Date.now());
+  today.setHours(0, 0, 0, 0);
+  if (ms >= today.getTime()) return new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(ms);
+  if (ms >= today.getTime() - 86_400_000) {
+    const text = new Intl.RelativeTimeFormat(lang, { numeric: "auto" }).format(-1, "day");
+    return text.charAt(0).toLocaleUpperCase(lang) + text.slice(1);
+  }
+  return new Intl.DateTimeFormat(lang, { day: "numeric", month: "short" }).format(ms);
+}
+
+/** When a version was named: the day and the time (24 hours). */
+function stamp(ms: number, lang: string): string {
+  return new Intl.DateTimeFormat(lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(ms);
+}
+
+const RANK: Record<string, number> = { editing: 3, suggesting: 2, viewing: 1 };
+
+/** Keys in an open menu: the arrows move, Escape closes it back to its
+ *  button, Tab leaves it. */
+function menuKeys(event: KeyboardEvent, close: () => void): void {
+  const menu = event.currentTarget as HTMLElement;
+  const items = [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([disabled])')];
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+    menu.parentElement?.querySelector<HTMLElement>("button[aria-haspopup]")?.focus();
+    return;
+  }
+  if (event.key === "Tab") {
+    close();
+    return;
+  }
+  const at = items.indexOf(event.composedPath()[0] as HTMLElement);
+  const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[event.key];
+  if (to === undefined || !items.length) return;
+  event.preventDefault();
+  items[(to + items.length) % items.length]?.focus();
+}
+
 @customElement("ortus-docs-editor")
 export class OrtusDocsEditor extends LitElement {
   static override styles = [
@@ -61,6 +114,7 @@ export class OrtusDocsEditor extends LitElement {
         grid-template-rows: auto auto 1fr;
         min-block-size: var(--ortus-screen, 100vh);
         color: var(--ortus-text);
+        font-family: var(--ortus-font);
       }
       :host([embedded]) {
         min-block-size: 0;
@@ -68,46 +122,74 @@ export class OrtusDocsEditor extends LitElement {
       }
       header {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 12px;
-        padding-block: 12px;
-        padding-inline: 24px;
-        border-block-end: 1px solid var(--ortus-line);
+        gap: 10px;
+        margin-block: 14px 0;
+        margin-inline: 20px;
+        padding-block: 10px;
+        padding-inline: 14px;
+        border-radius: 16px;
+        border: 1px solid var(--ortus-glass-line);
+        background: var(--ortus-glass);
+        box-shadow: var(--ortus-glass-shadow);
       }
-      .back {
-        inline-size: 36px;
-        block-size: 36px;
-        border: 0;
-        background: none;
+      .crumb {
+        display: inline-flex;
+        align-items: center;
+        min-block-size: 24px;
+        gap: 4px;
+        color: var(--ortus-text-3);
+        font-size: 13px;
+        text-decoration: none;
+        border-radius: 6px;
+      }
+      .crumb:hover {
         color: var(--ortus-text);
-        font-size: 18px;
-        cursor: pointer;
       }
-      .title {
-        display: grid;
-        min-inline-size: 0;
-      }
-      .title input {
-        border: 0;
+      .name {
+        field-sizing: content;
+        min-inline-size: 8ch;
+        max-inline-size: min(420px, 100%);
+        inline-size: auto;
+        block-size: 32px;
+        padding-inline: 4px;
+        border: 1px solid transparent;
+        border-radius: 8px;
         background: transparent;
         color: var(--ortus-text);
         font: inherit;
-        font-size: 16px;
+        font-size: 15px;
         font-weight: 600;
-        padding: 0;
-        inline-size: 320px;
       }
-      .title small {
+      .name:hover:not([readonly]) {
+        border-color: var(--ortus-line-strong);
+      }
+      .pill {
+        padding-block: 2px;
+        padding-inline: 8px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--ortus-lime);
+        background: color-mix(in srgb, var(--ortus-lime) 10%, transparent);
+        white-space: nowrap;
+      }
+      .pill.saving {
         color: var(--ortus-text-3);
-        font-size: 13px;
+        background: var(--ortus-current);
+      }
+      .pill.trouble {
+        color: var(--ortus-red);
+        background: color-mix(in srgb, var(--ortus-red) 12%, transparent);
       }
       .chip {
-        padding-block: 3px;
+        padding-block: 2px;
         padding-inline: 8px;
         border-radius: 6px;
         font-size: 12px;
         font-weight: 600;
-        background: var(--ortus-surface-2);
+        background: var(--ortus-current);
         color: var(--ortus-text-2);
       }
       .chip.label {
@@ -115,78 +197,190 @@ export class OrtusDocsEditor extends LitElement {
         background: color-mix(in srgb, var(--ortus-orange) 18%, transparent);
         color: var(--ortus-orange);
       }
-      .spacer {
-        flex: 1;
-      }
       .people {
         display: flex;
+        margin-inline-start: auto;
+        padding-inline-start: 6px;
       }
       .people span {
         display: grid;
         place-items: center;
-        inline-size: 34px;
-        block-size: 34px;
-        border-radius: 10px;
+        inline-size: 30px;
+        block-size: 30px;
+        box-sizing: border-box;
+        border-radius: 50%;
         margin-inline-start: -6px;
         border: 2px solid var(--ortus-bg);
         color: #0a0b10;
-        font-size: 12px;
+        font-size: 11px;
         font-weight: 700;
+      }
+      .people span.editing {
+        border-color: var(--ortus-lime);
+      }
+      .people span.suggesting {
+        border-color: var(--ortus-orange);
       }
       select.mode {
         block-size: 40px;
-        padding-inline: 12px;
-        border-radius: 12px;
-        border: 1px solid var(--ortus-line-strong);
-        background: var(--ortus-surface);
+        padding-inline: 12px 32px;
+        border-radius: 10px;
+        border: 1px solid var(--ortus-line-input);
+        background-color: transparent;
         color: var(--ortus-text);
         font: inherit;
+        font-size: 13px;
+        font-weight: 500;
+      }
+      select.mode:focus-visible {
+        outline: 2px solid var(--ortus-accent);
+        outline-offset: 2px;
+      }
+      header .button {
+        block-size: 40px;
+        padding-inline: 12px;
+        font-size: 13px;
+        font-weight: 500;
+      }
+      header .button.quiet {
+        border-color: var(--ortus-line-input);
+      }
+      header .button.quiet[aria-expanded="true"] {
+        background: var(--ortus-current);
+      }
+      header .button.primary {
+        padding-inline: 14px;
         font-weight: 600;
       }
       .tools {
         display: flex;
-        gap: 6px;
+        flex-wrap: wrap;
+        gap: 4px;
         align-items: center;
-        padding-block: 10px;
-        padding-inline: 24px;
-        border-block-end: 1px solid var(--ortus-line);
+        margin-block: 10px 0;
+        margin-inline: 20px;
+        padding: 6px;
+        border-radius: 12px;
+        border: 1px solid var(--ortus-line);
+        background: var(--ortus-surface);
       }
       .tools button,
       .tools select {
         block-size: 36px;
-        padding-inline: 12px;
+        min-inline-size: 36px;
+        padding-inline: 10px;
         border: 0;
-        border-radius: 10px;
-        background: transparent;
+        border-radius: 8px;
+        background-color: transparent;
         color: var(--ortus-text);
         font: inherit;
-        font-weight: 600;
+        font-size: 13px;
         cursor: pointer;
       }
       .tools select {
-        background: var(--ortus-surface);
+        background-color: var(--ortus-current);
+        padding-inline: 8px 30px;
       }
-      .tools button[aria-pressed="true"] {
+      .tools button:disabled {
+        color: var(--ortus-text-4);
+        cursor: default;
+      }
+      .tools button:hover {
         background: var(--ortus-hover);
+      }
+      .tools button[aria-pressed="true"],
+      .tools button[aria-expanded="true"] {
+        background: var(--ortus-accent-soft);
+        color: var(--ortus-accent-text, var(--ortus-text));
+      }
+      .tools button:focus-visible,
+      .tools select:focus-visible,
+      [role^="menuitem"]:focus-visible,
+      .fold:focus-visible,
+      .crumb:focus-visible,
+      .name:focus-visible,
+      .version-text:focus-visible {
+        outline: 2px solid var(--ortus-accent);
+        outline-offset: 2px;
+      }
+      .tools .bold {
+        font-weight: 700;
+        font-size: 14px;
+      }
+      .tools .italic {
+        font-style: italic;
+        font-size: 14px;
+      }
+      .tools .icon {
+        font-size: 16px;
+        line-height: 1;
+      }
+      .spacer {
+        flex: 1;
+      }
+      .more {
+        position: relative;
+      }
+      [role="menu"] {
+        position: absolute;
+        inset-block-start: calc(100% + 6px);
+        inset-inline-end: 0;
+        z-index: 6;
+        display: grid;
+        min-inline-size: 220px;
+        padding: 6px;
+        border-radius: 12px;
+        border: 1px solid var(--ortus-glass-line);
+        background: var(--ortus-glass-strong, var(--ortus-surface));
+        box-shadow: var(--ortus-glass-shadow);
+        backdrop-filter: blur(16px);
+      }
+      [role="menu"] hr {
+        inline-size: 100%;
+        margin-block: 4px;
+        border: 0;
+        border-block-start: 1px solid var(--ortus-line-strong);
+      }
+      .tools [role^="menuitem"] {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        block-size: auto;
+        min-block-size: 40px;
+        padding-inline: 12px;
+        font-size: 14px;
+        text-align: start;
+        white-space: nowrap;
+      }
+      .tools [role^="menuitem"]:disabled {
+        color: var(--ortus-text-3);
+        cursor: default;
+      }
+      .tick {
+        inline-size: 14px;
+        color: var(--ortus-lime);
       }
       .body {
         display: grid;
         grid-template-columns: minmax(0, 1fr) 320px;
-        gap: 32px;
-        padding-block: 32px;
-        padding-inline: 112px 24px;
+        gap: 20px;
+        padding: 20px;
         align-items: start;
       }
       .page {
+        inline-size: 100%;
+        max-inline-size: 760px;
         min-block-size: 70vh;
-        padding-block: 56px;
-        padding-inline: 64px;
-        border-radius: 6px;
-        background: #fafaf8;
-        color: #1b1d24;
-        font-family: "Source Serif 4", Georgia, serif;
-        font-size: 17px;
-        line-height: 1.6;
+        margin-inline: auto;
+        box-sizing: border-box;
+        padding-block: 40px;
+        padding-inline: 48px;
+        border-radius: 16px;
+        border: 1px solid var(--ortus-line);
+        background: var(--ortus-surface);
+        color: #dfe2ea;
+        font-size: 15px;
+        line-height: 1.65;
       }
       .ProseMirror {
         outline: none;
@@ -195,47 +389,64 @@ export class OrtusDocsEditor extends LitElement {
         position: relative;
       }
       .ProseMirror h1 {
-        font-size: 30px;
-        margin-block: 0 24px;
+        margin-block: 0 12px;
+        font-size: 28px;
+        font-weight: 600;
+        line-height: 1.25;
+        color: var(--ortus-text);
       }
       .ProseMirror h2 {
-        font-size: 20px;
-        margin-block: 24px 12px;
+        margin-block: 20px 8px;
+        font-size: 19px;
+        font-weight: 600;
+        color: var(--ortus-text);
       }
       .ProseMirror p {
         margin-block: 0 14px;
       }
+      .ProseMirror ul,
+      .ProseMirror ol {
+        margin-block: 0 14px;
+        padding-inline-start: 24px;
+      }
+      .ProseMirror li p {
+        margin-block: 0 4px;
+      }
       .ProseMirror table {
         border-collapse: collapse;
         inline-size: 100%;
-        font-family: var(--ortus-font);
-        font-size: 15px;
+        font-size: 14px;
         margin-block: 12px;
       }
       .ProseMirror td,
       .ProseMirror th {
-        border: 1px solid #c9ccd4;
-        padding-block: 10px;
-        padding-inline: 14px;
+        border-block-end: 1px solid var(--ortus-line);
+        padding: 8px;
         vertical-align: top;
         text-align: start;
       }
       .ProseMirror th {
-        background: #eef0f4;
+        border-block-end-color: var(--ortus-line-strong);
+        color: var(--ortus-text-3);
+        font-weight: 600;
       }
       .ProseMirror td p,
       .ProseMirror th p {
         margin: 0;
       }
+      .ProseMirror .selectedCell {
+        background: var(--ortus-accent-soft);
+      }
       ins.suggest-in {
-        color: #1d7a55;
+        color: var(--ortus-teal);
         text-decoration: underline;
       }
       del.suggest-out {
-        color: #c0392b;
+        color: var(--ortus-red);
       }
       mark.comment {
-        background: #fde9a6;
+        background: color-mix(in srgb, var(--ortus-orange) 25%, transparent);
+        border-block-end: 2px solid var(--ortus-orange);
         color: inherit;
       }
       .ProseMirror-yjs-cursor {
@@ -256,27 +467,49 @@ export class OrtusDocsEditor extends LitElement {
         font-family: var(--ortus-font);
         font-size: 12px;
         font-weight: 600;
-        color: #fff;
+        color: #0a0b10;
         white-space: nowrap;
       }
       aside {
-        display: grid;
-        gap: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        min-inline-size: 0;
       }
       .card {
-        display: grid;
+        display: flex;
+        flex-direction: column;
         gap: 10px;
-        padding: 20px;
-        border-radius: 18px;
+        padding: 14px;
+        border-radius: 14px;
         border: 1px solid var(--ortus-line);
         background: var(--ortus-surface);
         font-size: 14px;
+      }
+      .card.active {
+        border-color: var(--ortus-orange);
       }
       .card p {
         margin: 0;
         line-height: 1.5;
       }
       .card small {
+        color: var(--ortus-text-3);
+        font-size: 12px;
+      }
+      .quote {
+        font-size: 12px;
+        color: var(--ortus-text-3);
+        overflow-wrap: anywhere;
+      }
+      .card.active .quote {
+        color: var(--ortus-orange);
+      }
+      .post b {
+        font-weight: 600;
+      }
+      .time {
+        font-size: 12px;
         color: var(--ortus-text-3);
       }
       .card .who {
@@ -286,6 +519,33 @@ export class OrtusDocsEditor extends LitElement {
       .card .who b {
         color: var(--ortus-text);
       }
+      .fold {
+        align-self: flex-start;
+        min-block-size: 24px;
+        padding: 0;
+        border: 0;
+        background: none;
+        color: var(--ortus-text-3);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .fold:hover {
+        color: var(--ortus-text);
+      }
+      .card input,
+      .card textarea {
+        block-size: 40px;
+        border-radius: 10px;
+        border: 1px solid var(--ortus-line-input);
+        background: var(--ortus-bg);
+        font-size: 14px;
+      }
+      .card textarea {
+        block-size: auto;
+        padding-block: 8px;
+        padding-inline: 10px;
+      }
       .row {
         display: flex;
         gap: 8px;
@@ -293,12 +553,84 @@ export class OrtusDocsEditor extends LitElement {
       .row .button {
         flex: 1;
       }
+      .actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+      }
+      .card .button {
+        block-size: 36px;
+        padding-inline: 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 500;
+      }
+      .card .button.primary {
+        font-weight: 600;
+      }
       .assigned {
         color: var(--ortus-accent);
       }
       textarea {
         inline-size: 100%;
         box-sizing: border-box;
+        font: inherit;
+      }
+      .panel-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .panel-head h2 {
+        flex: 1;
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .panel-head h2:focus {
+        outline: none;
+      }
+      .close {
+        inline-size: 36px;
+        block-size: 36px;
+        padding: 0;
+      }
+      .versions-list {
+        display: grid;
+        gap: 4px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .versions-list li {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding-block: 8px;
+      }
+      .versions-list li + li {
+        border-block-start: 1px solid var(--ortus-line);
+      }
+      .versions-list li > span {
+        display: grid;
+        flex: 1;
+        min-inline-size: 0;
+        gap: 2px;
+      }
+      .versions-list b {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .version-text {
+        max-block-size: 50vh;
+        overflow: auto;
+        padding: 12px;
+        border-radius: 10px;
+        background: var(--ortus-field, var(--ortus-bg));
+        color: var(--ortus-text-2);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        line-height: 1.55;
       }
       dialog {
         inline-size: min(720px, 94vw);
@@ -325,6 +657,7 @@ export class OrtusDocsEditor extends LitElement {
       dialog label {
         display: grid;
         gap: 6px;
+        margin: 0;
         font-size: 13px;
         color: var(--ortus-text-2);
       }
@@ -337,9 +670,6 @@ export class OrtusDocsEditor extends LitElement {
         grid-template-columns: 1fr 1fr 150px 110px;
         gap: 8px;
       }
-      textarea {
-        font: inherit;
-      }
       .error {
         margin: 0;
         color: var(--ortus-red);
@@ -349,50 +679,65 @@ export class OrtusDocsEditor extends LitElement {
         display: none;
       }
       /* A phone: one pane at a time. The page fills the width; the
-         comments and suggestions are behind a button, with a way back.
-         The header and the toolbar wrap. */
+         comments, suggestions and versions are behind a button, with a
+         way back. The header and the toolbar wrap. */
       @media (max-width: 720px) {
         :host {
           grid-template-columns: minmax(0, 1fr);
         }
         header {
-          flex-wrap: wrap;
           gap: 8px;
+          margin-block: 8px 0;
+          margin-inline: 8px;
           padding-block: 8px;
-          padding-inline: 4px 12px;
+          padding-inline: 10px;
         }
-        .back {
-          inline-size: 44px;
-          block-size: 44px;
+        .crumb {
+          min-block-size: 44px;
         }
-        .title {
-          flex: 1 1 calc(100% - 60px);
+        .name {
+          flex: 1 1 140px;
+          min-block-size: 44px;
         }
-        .title input {
-          inline-size: 100%;
-          min-block-size: 32px;
-        }
-        .spacer {
-          display: none;
-        }
-        header .people {
-          margin-inline-start: auto;
-        }
-        select.mode,
+        header .button,
         .button {
           min-block-size: 44px;
         }
         .tools {
-          flex-wrap: wrap;
-          gap: 4px;
-          padding-block: 6px;
-          padding-inline: 8px;
+          margin-inline: 8px;
+          padding: 4px;
         }
         .tools button,
         .tools select {
           min-block-size: 44px;
           min-inline-size: 44px;
-          padding-inline: 10px;
+        }
+        .tools .spacer {
+          display: none;
+        }
+        /* The menu opens under the toolbar, inside the screen. */
+        .tools {
+          position: relative;
+        }
+        .more {
+          position: static;
+        }
+        [role="menu"] {
+          inset-inline-end: 4px;
+          max-inline-size: calc(100% - 8px);
+          box-sizing: border-box;
+        }
+        .fold,
+        select.mode,
+        .tools [role^="menuitem"] {
+          min-block-size: 44px;
+        }
+        .close {
+          inline-size: 44px;
+          block-size: 44px;
+        }
+        .card input {
+          block-size: 44px;
         }
         .phone {
           display: inline-flex;
@@ -415,10 +760,10 @@ export class OrtusDocsEditor extends LitElement {
           display: none;
         }
         .body.notes aside {
-          display: grid;
+          display: flex;
         }
         .notes-back {
-          justify-self: start;
+          align-self: flex-start;
           inline-size: auto;
           gap: 6px;
         }
@@ -445,6 +790,8 @@ export class OrtusDocsEditor extends LitElement {
   @state() private mode: Mode = "editing";
   @state() private people: Here[] = [];
   @state() private saved = true;
+  /** A change could not be sent; it is being tried again. */
+  @state() private trouble = false;
   @state() private list: Suggestion[] = [];
   @state() private comments: Comment[] = [];
   @state() private error = "";
@@ -457,6 +804,17 @@ export class OrtusDocsEditor extends LitElement {
   @state() private published = false;
   /** On a phone: the comments and suggestions show instead of the page. */
   @state() private notesOpen = false;
+  /** The folder the document is in (Drive's id), for the way back. */
+  @state() private folder = "";
+  @state() private moreOpen = false;
+  /** The version history shows in place of the comments. */
+  @state() private versionsOpen = false;
+  @state() private versions: Version[] | null = null;
+  @state() private shownVersion: (Version & { text: string }) | null = null;
+  /** Threads opened by a click (the others show their first comment). */
+  @state() private unfolded = new Set<string>();
+  /** The thread whose passage the cursor is in. */
+  @state() private activeThread = "";
   @query(".page") private page!: HTMLElement;
   private view: EditorView | null = null;
   private sync: Sync | null = null;
@@ -505,17 +863,32 @@ export class OrtusDocsEditor extends LitElement {
       // Focus would be lost with the page that opened the document: it
       // goes to the name (selected in a new one, to type over). Not to the
       // text, which would show a cursor to everyone else here.
-      const name = this.renderRoot.querySelector<HTMLInputElement>(".title input");
+      const name = this.renderRoot.querySelector<HTMLInputElement>(".name");
       if (history.state?.fresh && this.canEdit()) {
         name?.focus();
         name?.select();
         history.replaceState(null, "", location.href);
       } else if (!document.activeElement || document.activeElement === document.body) name?.focus();
+      if (!this.embedded) void this.findFolder();
+      // A notification of a reply opens its thread.
+      const asked = this.embedded ? null : new URLSearchParams(location.search).get("comment");
+      if (asked) this.unfolded = new Set([asked]);
       await this.loadComments();
       const [me, apps] = await Promise.all([call<{ role: string }>("GET", "/me"), call<{ apps: { id: string }[] }>("GET", "/apps")]);
       this.canPublish = (me.role === "admin" || me.role === "owner") && apps.apps.some((a) => a.id === "records");
     } catch (e) {
       this.error = e instanceof ApiError ? e.message : String(e);
+    }
+  }
+
+  /** The folder the document is in, from Drive (its parent); without it
+   * the way back goes to Drive's start. */
+  private async findFolder(): Promise<void> {
+    try {
+      const item = await call<{ parent?: string | null }>("GET", `/drive/items/${encodeURIComponent(this.docId())}`);
+      this.folder = item.parent ?? "";
+    } catch {
+      this.folder = "";
     }
   }
 
@@ -529,10 +902,14 @@ export class OrtusDocsEditor extends LitElement {
     this.sync = sync;
     sync.onPeople = (list) => (this.people = list);
     sync.onSaved = (saved) => (this.saved = saved);
+    sync.onTrouble = (trouble) => (this.trouble = trouble);
     sync.onGone = () => location.reload();
     sync.start(opened);
     const fragment = sync.doc.getXmlFragment("prosemirror");
-    sync.awareness.setLocalStateField("user", { name: opened.me.name, color: tone(opened.me.name) });
+    // What one is doing goes with one's presence: the others see who is
+    // editing and who is only viewing.
+    sync.awareness.setLocalStateField("user", { name: opened.me.name, color: tone(opened.me.name), mode: this.mode });
+    const item = schema.nodes.list_item!;
     const view = new EditorView(
       { mount: this.page },
       {
@@ -549,13 +926,25 @@ export class OrtusDocsEditor extends LitElement {
                 const label = document.createElement("div");
                 label.style.backgroundColor = user.color ?? "#a5b4ff";
                 label.textContent = user.name ?? "";
-                caret.append(document.createTextNode("\u2060"), label, document.createTextNode("\u2060"));
+                caret.append(document.createTextNode("⁠"), label, document.createTextNode("⁠"));
                 return caret;
               },
               selectionBuilder: () => ({ class: "ProseMirror-yjs-selection" }),
             }),
             yUndoPlugin(),
-            keymap({ "Mod-z": undo, "Mod-y": redo, "Mod-Shift-z": redo, "Mod-b": toggleMark(schema.marks.strong!), "Mod-i": toggleMark(schema.marks.em!), Tab: (state, dispatch) => goToNextCell(1)(state, dispatch) || (addRowAfter(state, dispatch && ((tr) => dispatch(tr))) && this.view !== null && goToNextCell(1)(this.view.state, dispatch)), "Shift-Tab": goToNextCell(-1) }),
+            keymap({
+              "Mod-z": undo,
+              "Mod-y": redo,
+              "Mod-Shift-z": redo,
+              "Mod-b": toggleMark(schema.marks.strong!),
+              "Mod-i": toggleMark(schema.marks.em!),
+              "Mod-Shift-8": this.toggleList,
+              Enter: splitListItem(item),
+              // In a table, Tab goes to the next cell (a new row after the
+              // last); in a list it indents the item.
+              Tab: (state, dispatch) => goToNextCell(1)(state, dispatch) || (addRowAfter(state, dispatch && ((tr) => dispatch(tr))) && this.view !== null && goToNextCell(1)(this.view.state, dispatch)) || (this.canEdit() && sinkListItem(item)(state, dispatch)),
+              "Shift-Tab": (state, dispatch) => goToNextCell(-1)(state, dispatch) || (this.canEdit() && liftListItem(item)(state, dispatch)),
+            }),
             keymap(baseKeymap),
             columnResizing(),
             tableEditing(),
@@ -587,18 +976,40 @@ export class OrtusDocsEditor extends LitElement {
     }
     view.updateState(view.state.apply(applied));
     if (applied.docChanged) this.list = suggestions(view.state.doc);
+    // The thread of the passage the cursor is in stands out.
+    const mark = view.state.selection.$from.marks().find((m) => m.type === schema.marks.comment);
+    this.activeThread = (mark?.attrs.id as string | undefined) ?? "";
   }
 
-  private command(cmd: (state: EditorState, dispatch?: (tr: Transaction) => void) => boolean): void {
+  private command(cmd: Command): void {
     if (!this.view) return;
     cmd(this.view.state, (tr) => this.dispatch(tr));
     this.view.focus();
+  }
+
+  /** Editing, suggesting or viewing: the text follows, and so does what
+   *  the others see of one. */
+  private setMode(mode: Mode): void {
+    this.mode = mode;
+    this.view?.setProps({});
+    const awareness = this.sync?.awareness;
+    const user = (awareness?.getLocalState() as { user?: Record<string, unknown> } | null)?.user;
+    awareness?.setLocalStateField("user", { ...user, mode });
   }
 
   private block(kind: string): void {
     if (kind === "p") this.command(setBlockType(schema.nodes.paragraph!));
     else this.command(setBlockType(schema.nodes.heading!, { level: Number(kind) }));
   }
+
+  private inBulletList(st: EditorState): boolean {
+    const { $from } = st.selection;
+    for (let d = $from.depth; d > 0; d--) if ($from.node(d).type === schema.nodes.bullet_list) return true;
+    return false;
+  }
+
+  /** Bulleted list on or off for the selected paragraphs. */
+  private readonly toggleList: Command = (state, dispatch) => (!this.canEdit() || this.mode === "viewing" ? false : this.inBulletList(state) ? liftListItem(schema.nodes.list_item!)(state, dispatch) : wrapInList(schema.nodes.bullet_list!)(state, dispatch));
 
   private insertTable(): void {
     const { table, table_row: row, table_cell: cell, table_header: head, paragraph } = schema.nodes;
@@ -629,6 +1040,7 @@ export class OrtusDocsEditor extends LitElement {
     }
     this.error = "";
     this.draftComment = { quote: view.state.doc.textBetween(from, to, " ").slice(0, 300), from, to };
+    this.versionsOpen = false;
     this.notesOpen = true;
   }
 
@@ -656,6 +1068,7 @@ export class OrtusDocsEditor extends LitElement {
     if (!body.trim()) return;
     const r = await call<{ comments: Comment[] }>("POST", `/docs/documents/${encodeURIComponent(this.docId())}/comments`, { thread, body });
     this.comments = r.comments;
+    this.unfolded = new Set([...this.unfolded, thread]);
     form.reset();
   }
 
@@ -722,12 +1135,166 @@ export class OrtusDocsEditor extends LitElement {
     }
   }
 
+  private async toggleVersions(): Promise<void> {
+    if (this.versionsOpen) {
+      this.closeVersions();
+      return;
+    }
+    this.versionsOpen = true;
+    this.notesOpen = true;
+    this.shownVersion = null;
+    this.versions = null;
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>(".versions h2")?.focus();
+    await this.loadVersions();
+  }
+
+  private closeVersions(): void {
+    this.versionsOpen = false;
+    this.notesOpen = false;
+    this.shownVersion = null;
+    void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLElement>("header .versions-button")?.focus());
+  }
+
+  private async loadVersions(): Promise<void> {
+    try {
+      this.versions = (await call<{ versions: Version[] }>("GET", `/docs/documents/${encodeURIComponent(this.docId())}/versions`)).versions;
+    } catch (err) {
+      this.error = err instanceof ApiError ? err.message : String(err);
+    }
+  }
+
+  /** Names the document as it is now: everything sent and folded in first. */
+  private async saveVersion(e: Event): Promise<void> {
+    e.preventDefault();
+    const form = e.target as HTMLFormElement;
+    const name = (form.elements.namedItem("version") as HTMLInputElement).value.trim();
+    try {
+      await this.sync?.settle();
+      await call("POST", `/docs/documents/${encodeURIComponent(this.docId())}/versions`, { name });
+      form.reset();
+      await this.loadVersions();
+    } catch (err) {
+      this.error = err instanceof ApiError ? err.message : String(err);
+    }
+  }
+
+  /** A version's text, to read (there is no going back to it). */
+  private async showVersion(v: Version): Promise<void> {
+    try {
+      const r = await call<{ before: string }>("GET", `/docs/documents/${encodeURIComponent(this.docId())}/changes?since=${v.n}`);
+      this.shownVersion = { ...v, text: r.before };
+      await this.updateComplete;
+      this.renderRoot.querySelector<HTMLElement>(".version-text")?.focus();
+    } catch (err) {
+      this.error = err instanceof ApiError ? err.message : String(err);
+    }
+  }
+
+  private async openMore(): Promise<void> {
+    this.moreOpen = !this.moreOpen;
+    if (!this.moreOpen) return;
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>('[role="menu"] [role^="menuitem"]:not([disabled])')?.focus();
+  }
+
+  /** A menu item's action, with the menu closed first. */
+  private pick(action: () => void): void {
+    this.moreOpen = false;
+    action();
+  }
+
   private isActive(mark: "strong" | "em"): boolean {
     const st = this.view?.state;
     if (!st) return false;
     const type = schema.marks[mark]!;
     const { from, to, empty, $from } = st.selection;
     return empty ? !!type.isInSet(st.storedMarks ?? $from.marks()) : st.doc.rangeHasMark(from, to, type);
+  }
+
+  private versionName(v: Version): string {
+    return v.name || t(this.localize, "versionN", { n: v.n });
+  }
+
+  private renderVersions(lang: string) {
+    const shown = this.shownVersion;
+    return html`<aside class="versions" aria-label=${t(this.localize, "versionHistory")}>
+      <div class="panel-head">
+        <h2 tabindex="-1">${t(this.localize, "versionHistory")}</h2>
+        <button class="button close" aria-label=${t(this.localize, "close")} title=${t(this.localize, "close")} @click=${this.closeVersions}><span aria-hidden="true">✕</span></button>
+      </div>
+      ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
+      ${shown
+        ? html`<section class="card" aria-label=${this.versionName(shown)}>
+            <span class="who"><b>${this.versionName(shown)}</b> · ${[shown.by, stamp(shown.at, lang)].filter(Boolean).join(", ")}</span>
+            <small>${t(this.localize, "readOnlyVersion")}</small>
+            <div class="version-text" tabindex="0" role="document" aria-label=${t(this.localize, "versionText", { name: this.versionName(shown) })}>${shown.text}</div>
+            <div class="actions"><button class="button" @click=${() => (this.shownVersion = null)}>${t(this.localize, "allVersions")}</button></div>
+          </section>`
+        : html`${this.canEdit()
+              ? html`<form class="card" aria-label=${t(this.localize, "saveVersion")} @submit=${this.saveVersion}>
+                  <input class="input" name="version" maxlength="100" aria-label=${t(this.localize, "versionName")} placeholder=${t(this.localize, "versionName")} />
+                  <div class="actions"><button class="button primary">${t(this.localize, "saveVersion")}</button></div>
+                </form>`
+              : nothing}
+            <section class="card" aria-label=${t(this.localize, "namedVersions")}>
+              ${this.versions === null
+                ? nothing
+                : this.versions.length
+                  ? html`<ul class="versions-list">
+                      ${this.versions.map(
+                        (v) => html`<li>
+                          <span><b>${this.versionName(v)}</b><small>${[v.by, stamp(v.at, lang)].filter(Boolean).join(", ")}</small></span>
+                          <button class="button" aria-label=${t(this.localize, "viewVersion", { name: this.versionName(v) })} @click=${() => this.showVersion(v)}>${t(this.localize, "view")}</button>
+                        </li>`,
+                      )}
+                    </ul>`
+                  : html`<small>${t(this.localize, "noVersions")}</small>`}
+            </section>`}
+    </aside>`;
+  }
+
+  private renderNotes(o: Opened, lang: string, threads: string[]) {
+    return html`<aside aria-label=${t(this.localize, "notes")}>
+      <button class="button phone notes-back" @click=${() => (this.notesOpen = false)}><span aria-hidden="true">${document.dir === "rtl" ? "›" : "‹"}</span>${t(this.localize, "back")}</button>
+      ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
+      ${this.draftComment
+        ? html`<form class="card active" @submit=${this.saveComment} aria-label=${t(this.localize, "newComment")}>
+            <span class="quote">“${this.draftComment.quote}”</span>
+            <textarea class="input" rows="3" required aria-label=${t(this.localize, "comment")}></textarea>
+            <input class="input" type="email" placeholder=${t(this.localize, "assignTo")} aria-label=${t(this.localize, "assignTo")} />
+            <div class="actions"><button type="button" class="button" @click=${() => (this.draftComment = null)}>${t(this.localize, "cancel")}</button><button class="button primary">${t(this.localize, "comment")}</button></div>
+          </form>`
+        : nothing}
+      ${this.list.map(
+        (s) => html`<section class="card" aria-label=${t(this.localize, "suggestionBy", { who: s.author })}>
+          <span class="who"><b>${s.author}</b> ${t(this.localize, "suggested")} · ${ago(s.at, lang)}</span>
+          <p>${s.deleted && s.inserted ? t(this.localize, "replace", { old: s.deleted, new: s.inserted }) : s.inserted ? t(this.localize, "insert", { new: s.inserted }) : t(this.localize, "remove", { old: s.deleted })}</p>
+          ${this.canEdit() ? html`<div class="row"><button class="button primary" @click=${() => this.decide(s, true)}>${t(this.localize, "accept")}</button><button class="button" @click=${() => this.decide(s, false)}>${t(this.localize, "reject")}</button></div>` : nothing}
+        </section>`,
+      )}
+      ${threads.map((thread) => {
+        const posts = this.comments.filter((c) => c.thread === thread);
+        const first = posts[0]!;
+        const active = thread === this.activeThread;
+        // A thread with replies shows its first comment and how many
+        // replies there are; a click opens it.
+        const open = posts.length === 1 || active || this.unfolded.has(thread);
+        return html`<section class="card ${active ? "active" : ""}" aria-label=${t(this.localize, "commentBy", { who: first.author })}>
+          ${first.quote ? html`<span class="quote">“${first.quote}”</span>` : nothing}
+          ${(open ? posts : [first]).map((p) => html`<p class="post"><b>${p.author}</b> <span class="time">${when(p.at, lang)}</span><br />${p.body}</p>`)}
+          ${first.assignedTo ? html`<small class="assigned">${t(this.localize, "assignedTo", { who: first.assignedTo })}</small>` : nothing}
+          ${open
+            ? o.role !== "view"
+              ? html`<form class="reply" @submit=${(e: Event) => (e.preventDefault(), this.reply(thread, e.target as HTMLFormElement))}>
+                  <input class="input" aria-label=${t(this.localize, "reply")} placeholder=${t(this.localize, "reply")} />
+                  <div class="actions"><button type="button" class="button" @click=${() => this.resolve(thread)}>${t(this.localize, "resolve")}</button><button class="button primary">${t(this.localize, "reply")}</button></div>
+                </form>`
+              : nothing
+            : html`<button class="fold" aria-expanded="false" @click=${() => (this.unfolded = new Set([...this.unfolded, thread]))}>${t(this.localize, "replies", { count: posts.length - 1 })}</button>`}
+        </section>`;
+      })}
+    </aside>`;
   }
 
   override render() {
@@ -742,25 +1309,39 @@ export class OrtusDocsEditor extends LitElement {
       ["viewing", "viewing"],
     ];
     const allowed = modes.filter(([m]) => (m === "editing" ? this.canEdit() : m === "suggesting" ? o.role !== "view" : true));
-    const unique = [...new Map(this.people.map((p) => [p.user, p])).values()];
+    // One face per person: what they do is the most of what their open
+    // editors do (one's own is what this one does now).
+    const here = new Map<string, { name: string; mode: string }>();
+    for (const p of this.people) {
+      const mode = p.client === this.sync?.client ? this.mode : (p.mode ?? "viewing");
+      const was = here.get(p.user);
+      if (!was || (RANK[mode] ?? 0) > (RANK[was.mode] ?? 0)) here.set(p.user, { name: p.name ?? "?", mode });
+    }
     const threads = [...new Set(this.comments.filter((c) => !c.resolved).map((c) => c.thread))];
+    const folderName = o.path.length ? o.path[o.path.length - 1]! : t(this.localize, "drive");
+    const pill = this.trouble ? "trouble" : this.saved ? "saved" : "saving";
+    const inList = this.view ? this.inBulletList(this.view.state) : false;
+    const approval = !this.embedded && this.canEdit();
     return html`<header>
-        ${this.embedded ? nothing : html`<button class="back" aria-label=${t(this.localize, "back")} @click=${() => location.assign("/drive")}>${document.dir === "rtl" ? "›" : "‹"}</button>`}
-        <div class="title">
-          <input aria-label=${t(this.localize, "docName")} .value=${o.name} ?readonly=${!this.canEdit()} @change=${(e: Event) => this.rename((e.target as HTMLInputElement).value)} />
-          <small>${[...o.path, this.saved ? t(this.localize, "saved") : t(this.localize, "saving")].join(" / ").replace(/ \/ ([^/]+)$/, " · $1")}</small>
-        </div>
+        ${this.embedded ? nothing : html`<a class="crumb" href=${this.folder && o.path.length ? `/drive?folder=${encodeURIComponent(this.folder)}` : "/drive"} title=${o.path.join(" / ")}>${folderName}<span aria-hidden="true">/</span></a>`}
+        <input class="name" aria-label=${t(this.localize, "docName")} .value=${o.name} ?readonly=${!this.canEdit()} @change=${(e: Event) => this.rename((e.target as HTMLInputElement).value)} />
+        <span class="pill ${pill}" role="status">${t(this.localize, pill === "trouble" ? "notSaved" : pill === "saved" ? "saved" : "saving")}</span>
         ${o.label ? html`<span class="chip label">${o.label.toUpperCase()}</span>` : nothing}
         <span class="chip">${t(this.localize, stateKey)}</span>
-        <span class="spacer"></span>
-        <div class="people" aria-label=${t(this.localize, "hereNow")}>${unique.map((p) => html`<span title=${p.name ?? ""} .style=${`background: ${tone(p.name ?? p.user)}`}>${initials(p.name ?? "?")}</span>`)}</div>
-        <select class="mode" aria-label=${t(this.localize, "mode")} .value=${this.mode} @change=${(e: Event) => ((this.mode = (e.target as HTMLSelectElement).value as Mode), this.view?.setProps({}))}>
+        <span class="people" role="group" aria-label=${t(this.localize, "hereNow")}>
+          ${[...here.values()].map(({ name, mode }) => {
+            const said = t(this.localize, mode === "editing" ? "isEditing" : mode === "suggesting" ? "isSuggesting" : "isViewing", { who: name });
+            return html`<span role="img" class=${mode} aria-label=${said} title=${said} .style=${`background: ${tone(name)}`}>${initials(name)}</span>`;
+          })}
+        </span>
+        <select class="mode" aria-label=${t(this.localize, "mode")} .value=${this.mode} @change=${(e: Event) => this.setMode((e.target as HTMLSelectElement).value as Mode)}>
           ${allowed.map(([m, key]) => html`<option value=${m} ?selected=${m === this.mode}>${t(this.localize, key)}</option>`)}
         </select>
-        ${this.embedded ? nothing : html`${this.canEdit() && review?.state !== "open" ? html`<button class="button" @click=${() => this.renderRoot.querySelector<HTMLDialogElement>("dialog.approval")?.showModal()}>${t(this.localize, "sendForApproval")}</button>` : nothing}
-        ${this.canEdit() && review?.state === "open" ? html`<button class="button" @click=${this.withdraw}>${t(this.localize, "withdraw")}</button>` : nothing}
-        ${this.canPublish ? html`<button class="button" ?disabled=${this.published} @click=${() => this.renderRoot.querySelector<HTMLDialogElement>("dialog.publish")?.showModal()}>${this.published ? t(this.localize, "publishedMustRead") : t(this.localize, "publishMustRead")}</button>` : nothing}
-        <button class="button primary" @click=${() => location.assign(`/drive?file=${encodeURIComponent(o.id)}&share=1`)}>${t(this.localize, "share")}</button>`}
+        <button class="button quiet phone notes-toggle" aria-expanded=${this.notesOpen && !this.versionsOpen ? "true" : "false"} @click=${() => ((this.versionsOpen = false), (this.notesOpen = !this.notesOpen))}>${t(this.localize, "notes")} (${this.list.length + threads.length})</button>
+        ${this.embedded
+          ? nothing
+          : html`<button class="button quiet versions-button" aria-expanded=${this.versionsOpen ? "true" : "false"} @click=${this.toggleVersions}>${t(this.localize, "versionHistory")}</button>
+              <button class="button primary" @click=${() => location.assign(`/drive?file=${encodeURIComponent(o.id)}&share=1`)}>${t(this.localize, "share")}</button>`}
       </header>
       <div class="tools" role="toolbar" aria-label=${t(this.localize, "format")}>
         <select aria-label=${t(this.localize, "style")} @change=${(e: Event) => this.block((e.target as HTMLSelectElement).value)}>
@@ -768,54 +1349,39 @@ export class OrtusDocsEditor extends LitElement {
           <option value="1">${t(this.localize, "heading1")}</option>
           <option value="2">${t(this.localize, "heading2")}</option>
         </select>
-        <button aria-label=${t(this.localize, "bold")} aria-pressed=${this.isActive("strong") ? "true" : "false"} @click=${() => this.command(toggleMark(schema.marks.strong!))}><b>B</b></button>
-        <button aria-label=${t(this.localize, "italic")} aria-pressed=${this.isActive("em") ? "true" : "false"} @click=${() => this.command(toggleMark(schema.marks.em!))}><i>I</i></button>
-        <button @click=${this.insertTable}>${t(this.localize, "table")}</button>
-        <button @click=${() => this.command(addRowAfter)} aria-label=${t(this.localize, "addRow")}>+${t(this.localize, "row")}</button>
+        <button class="bold" aria-label=${t(this.localize, "bold")} title=${t(this.localize, "bold")} aria-pressed=${this.isActive("strong") ? "true" : "false"} @click=${() => this.command(toggleMark(schema.marks.strong!))}>B</button>
+        <button class="italic" aria-label=${t(this.localize, "italic")} title=${t(this.localize, "italic")} aria-pressed=${this.isActive("em") ? "true" : "false"} @click=${() => this.command(toggleMark(schema.marks.em!))}>I</button>
+        <button class="icon" aria-label=${t(this.localize, "bulletList")} title=${t(this.localize, "bulletList")} aria-keyshortcuts="Control+Shift+8 Meta+Shift+8" aria-pressed=${inList ? "true" : "false"} ?disabled=${!this.canEdit()} @click=${() => this.command(this.toggleList)}><span aria-hidden="true">•</span></button>
+        <button class="icon" aria-label=${t(this.localize, "insertTable")} title=${t(this.localize, "insertTable")} @click=${this.insertTable}><span aria-hidden="true">▦</span></button>
         <button @click=${this.startComment}>${t(this.localize, "comment")}</button>
-        <button aria-pressed=${this.mode === "suggesting" ? "true" : "false"} ?disabled=${o.role === "view"} @click=${() => ((this.mode = this.mode === "suggesting" ? (this.canEdit() ? "editing" : "suggesting") : "suggesting"), this.view?.setProps({}))}>${this.mode === "suggesting" ? t(this.localize, "trackOn") : t(this.localize, "trackOff")}</button>
         <span class="spacer"></span>
-        <button @click=${() => this.view && downloadDocx(o.name, this.view.state.doc.toJSON())}>${t(this.localize, "downloadWord")}</button>
-        <button @click=${() => printPdf(o.name, this.page)}>${t(this.localize, "pdf")}</button>
-        <button class="phone" aria-expanded=${this.notesOpen ? "true" : "false"} @click=${() => (this.notesOpen = !this.notesOpen)}>${t(this.localize, "notes")} (${this.list.length + threads.length})</button>
+        <div
+          class="more"
+          @focusout=${(e: FocusEvent) => {
+            const next = e.relatedTarget as Node | null;
+            if (!next || !(e.currentTarget as HTMLElement).contains(next)) this.moreOpen = false;
+          }}
+        >
+          <button aria-haspopup="menu" aria-expanded=${this.moreOpen ? "true" : "false"} @click=${this.openMore}>${t(this.localize, "more")} <span aria-hidden="true">▾</span></button>
+          ${this.moreOpen
+            ? html`<div role="menu" aria-label=${t(this.localize, "more")} @keydown=${(e: KeyboardEvent) => menuKeys(e, () => (this.moreOpen = false))}>
+                <button role="menuitemcheckbox" aria-checked=${this.mode === "suggesting" ? "true" : "false"} ?disabled=${o.role === "view"} @click=${() => this.pick(() => this.setMode(this.mode === "suggesting" ? (this.canEdit() ? "editing" : "suggesting") : "suggesting"))}><span class="tick" aria-hidden="true">${this.mode === "suggesting" ? "✓" : ""}</span>${t(this.localize, "suggestChanges")}</button>
+                <button role="menuitem" @click=${() => this.pick(() => this.command(addRowAfter))}><span class="tick" aria-hidden="true"></span>${t(this.localize, "addRow")}</button>
+                <hr />
+                <button role="menuitem" @click=${() => this.pick(() => this.view && downloadDocx(o.name, this.view.state.doc.toJSON()))}><span class="tick" aria-hidden="true"></span>${t(this.localize, "downloadWord")}</button>
+                <button role="menuitem" @click=${() => this.pick(() => printPdf(o.name, this.page))}><span class="tick" aria-hidden="true"></span>${t(this.localize, "pdf")}</button>
+                ${approval || this.canPublish ? html`<hr />` : nothing}
+                ${approval && review?.state !== "open" ? html`<button role="menuitem" @click=${() => this.pick(() => this.renderRoot.querySelector<HTMLDialogElement>("dialog.approval")?.showModal())}><span class="tick" aria-hidden="true"></span>${t(this.localize, "sendForApproval")}</button>` : nothing}
+                ${approval && review?.state === "open" ? html`<button role="menuitem" @click=${() => this.pick(() => void this.withdraw())}><span class="tick" aria-hidden="true"></span>${t(this.localize, "withdraw")}</button>` : nothing}
+                ${this.canPublish && !this.embedded ? html`<button role="menuitem" ?disabled=${this.published} @click=${() => this.pick(() => this.renderRoot.querySelector<HTMLDialogElement>("dialog.publish")?.showModal())}><span class="tick" aria-hidden="true">${this.published ? "✓" : ""}</span>${this.published ? t(this.localize, "publishedMustRead") : t(this.localize, "publishMustRead")}</button>` : nothing}
+              </div>`
+            : nothing}
+        </div>
       </div>
       <div class="body ${this.notesOpen ? "notes" : ""}">
         ${this.error && !this.notesOpen ? html`<p class="error phone" role="alert">${this.error}</p>` : nothing}
         <div class="page"></div>
-        <aside aria-label=${t(this.localize, "notes")}>
-          <button class="button phone notes-back" @click=${() => (this.notesOpen = false)}><span aria-hidden="true">${document.dir === "rtl" ? "›" : "‹"}</span>${t(this.localize, "back")}</button>
-          ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
-          ${this.draftComment
-            ? html`<form class="card" @submit=${this.saveComment} aria-label=${t(this.localize, "newComment")}>
-                <small>“${this.draftComment.quote}”</small>
-                <textarea class="input" rows="3" required aria-label=${t(this.localize, "comment")}></textarea>
-                <input class="input" type="email" placeholder=${t(this.localize, "assignTo")} aria-label=${t(this.localize, "assignTo")} />
-                <div class="row"><button type="button" class="button" @click=${() => (this.draftComment = null)}>${t(this.localize, "cancel")}</button><button class="button primary">${t(this.localize, "comment")}</button></div>
-              </form>`
-            : nothing}
-          ${this.list.map(
-            (s) => html`<section class="card" aria-label=${t(this.localize, "suggestionBy", { who: s.author })}>
-              <span class="who"><b>${s.author}</b> ${t(this.localize, "suggested")} · ${ago(s.at, lang)}</span>
-              <p>${s.deleted && s.inserted ? t(this.localize, "replace", { old: s.deleted, new: s.inserted }) : s.inserted ? t(this.localize, "insert", { new: s.inserted }) : t(this.localize, "remove", { old: s.deleted })}</p>
-              ${this.canEdit() ? html`<div class="row"><button class="button primary" @click=${() => this.decide(s, true)}>${t(this.localize, "accept")}</button><button class="button" @click=${() => this.decide(s, false)}>${t(this.localize, "reject")}</button></div>` : nothing}
-            </section>`,
-          )}
-          ${threads.map((thread) => {
-            const posts = this.comments.filter((c) => c.thread === thread);
-            const first = posts[0]!;
-            return html`<section class="card" aria-label=${t(this.localize, "commentBy", { who: first.author })}>
-              <span class="who"><b>${first.author}</b> ${first.quote ? t(this.localize, "on", { what: first.quote }) : ""}</span>
-              ${posts.map((p, i) => html`<p>${i ? html`<b>${p.author}</b>: ` : nothing}${p.body}</p>`)}
-              <small>${posts.length > 1 ? t(this.localize, "replies", { count: posts.length - 1 }) : ""}${first.assignedTo ? html` · <span class="assigned">${t(this.localize, "assignedTo", { who: first.assignedTo })}</span>` : nothing}</small>
-              ${o.role !== "view"
-                ? html`<form class="row" @submit=${(e: Event) => (e.preventDefault(), this.reply(thread, e.target as HTMLFormElement))}>
-                    <input class="input" aria-label=${t(this.localize, "reply")} placeholder=${t(this.localize, "reply")} />
-                    <button type="button" class="button" @click=${() => this.resolve(thread)}>${t(this.localize, "resolve")}</button>
-                  </form>`
-                : nothing}
-            </section>`;
-          })}
-        </aside>
+        ${this.versionsOpen ? this.renderVersions(lang) : this.renderNotes(o, lang, threads)}
       </div>
       <dialog class="publish" aria-label=${t(this.localize, "publishMustRead")}>
         <form @submit=${this.publish}>

@@ -12,7 +12,8 @@ test("a document is signed in a route and filed", async ({ page }) => {
   await editor.getByRole("textbox", { name: en.untitled }).click();
   await page.keyboard.type("Approved for use by all districts.");
   await expect(editor.getByText(en.saved)).toBeVisible();
-  await editor.getByRole("button", { name: en.sendForApproval }).click();
+  await editor.getByRole("toolbar").getByRole("button", { name: en.more }).click();
+  await editor.getByRole("menuitem", { name: en.sendForApproval }).click();
   const send = editor.getByRole("dialog", { name: en.sendForApproval });
   await send.getByLabel("Reviewer 1", { exact: true }).fill("olena@ministry.example");
   await send.getByLabel("What reviewer 1 does", { exact: true }).fill("Author signs");

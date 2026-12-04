@@ -25,5 +25,11 @@ test("the editor opens a given document, embedded", async ({ page }) => {
   await expect(stage.getByLabel(en.docName)).toHaveValue("Shelter capacity");
   await expect(stage.getByRole("button", { name: en.back })).toHaveCount(0);
   await expect(stage.getByRole("button", { name: en.share })).toHaveCount(0);
+  await expect(stage.getByRole("link", { name: "Plans" })).toHaveCount(0);
+  await expect(stage.getByRole("button", { name: en.versionHistory })).toHaveCount(0);
+  // Word and PDF stay, in More; sending for approval does not.
+  await stage.getByRole("button", { name: en.more }).click();
+  await expect(stage.getByRole("menuitem", { name: en.downloadWord })).toBeVisible();
+  await expect(stage.getByRole("menuitem", { name: en.sendForApproval })).toHaveCount(0);
   await expect(stage.getByRole("textbox", { name: "Shelter capacity" })).toBeVisible();
 });

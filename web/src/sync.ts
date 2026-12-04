@@ -47,6 +47,9 @@ export interface Here {
   client: string;
   user: string;
   name: string | null;
+  /** What that editor is doing (editing, suggesting or viewing), from its
+   * presence; unknown from an older client. */
+  mode?: string;
 }
 
 export class Sync {
@@ -59,6 +62,12 @@ export class Sync {
   onPeople: (people: Here[]) => void = () => undefined;
   onSaved: (saved: boolean) => void = () => undefined;
   onGone: () => void = () => undefined;
+  /** A change could not be sent (offline, or the server refused it): it
+   * is tried again until it goes. */
+  onTrouble: (trouble: boolean) => void = () => undefined;
+  /** Each editor's presence: its awareness client, remembered (a state
+   * sent again unchanged names none). */
+  private readonly clients = new Map<string, number>();
   private events: EventSource | null = null;
   private queue: Uint8Array[] = [];
   private sending = false;
@@ -147,13 +156,21 @@ export class Sync {
             /* a broken state is ignored */
           }
           this.awareness.off("update", note);
+          if (touched.length) this.clients.set(p.client, touched[0]!);
           for (const id of touched) {
             const st = this.awareness.getStates().get(id) as { user?: { name?: string; color?: string } } | undefined;
             if (st?.user) st.user = { ...st.user, name: p.name ?? "" };
           }
         }
       }
-      this.onPeople(list.map(({ client, user, name }) => ({ client, user, name })));
+      const states = this.awareness.getStates() as Map<number, { user?: { mode?: string } }>;
+      this.onPeople(
+        list.map(({ client, user, name }) => {
+          const id = client === this.client ? this.doc.clientID : this.clients.get(client);
+          const mode = id === undefined ? undefined : states.get(id)?.user?.mode;
+          return { client, user, name, ...(mode ? { mode } : {}) };
+        }),
+      );
     });
     this.events.addEventListener("reload", () => void this.resync());
     // The server ends a stream after a while: come back from where we were.
@@ -178,10 +195,12 @@ export class Sync {
         this.queue.unshift(update);
       } else if (!r.ok) {
         this.queue.unshift(update);
+        this.onTrouble(true);
         await new Promise((done) => window.setTimeout(done, 2000));
-      }
+      } else this.onTrouble(false);
     } catch {
       this.queue.unshift(update);
+      this.onTrouble(true);
       await new Promise((done) => window.setTimeout(done, 2000));
     } finally {
       this.pending--;
