@@ -9,6 +9,16 @@ test.describe.configure({ mode: "serial" });
 const editor = (page: Page) => page.locator("ortus-docs-editor");
 let address = "";
 
+/** The document's own text: someone else's cursor (a name label) can sit
+ * in the middle of a word. */
+function ownText(l: import("@playwright/test").Locator): Promise<string> {
+  return l.evaluate((e) => {
+    const copy = e.cloneNode(true) as HTMLElement;
+    copy.querySelectorAll(".ProseMirror-yjs-cursor").forEach((c) => c.remove());
+    return copy.textContent ?? "";
+  });
+}
+
 test("a new document is written and saved", async ({ page }) => {
   await page.goto("/docs");
   await page.locator("ortus-docs-home").getByRole("button", { name: en.newDocument }).click();
@@ -33,12 +43,12 @@ test("a broken update from someone does not stop the document opening", async ({
   const r = await page.request.post(`/api/v1/docs/documents/${id}/updates?client=bad`, { headers: { "X-Requested-With": "ortus", "Content-Type": "application/octet-stream" }, data: Buffer.from([1, 2, 3]) });
   expect(r.ok()).toBeTruthy();
   await page.goto(address);
-  await expect(editor(page).locator(".ProseMirror")).toContainText("sports hall");
+  await expect.poll(() => ownText(editor(page).locator(".ProseMirror"))).toContain("sports hall");
 });
 
 test("a change made elsewhere arrives live; a suggestion is accepted", async ({ page, browser }) => {
   await page.goto(address);
-  await expect(editor(page).locator(".ProseMirror")).toContainText("sports hall");
+  await expect.poll(() => ownText(editor(page).locator(".ProseMirror"))).toContain("sports hall");
   // Another window (the same person, as another editor would be).
   const other = await (await browser.newContext({ storageState: "test-results/owner.json" })).newPage();
   await other.goto(address);
@@ -47,7 +57,9 @@ test("a change made elsewhere arrives live; a suggestion is accepted", async ({ 
   other.on("pageerror", (e) => errors.push(e.message));
   other.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-  await expect(there.locator(".ProseMirror")).toContainText("sports hall");
+  // Which request was refused, when one is (the console only says a status).
+  for (const w of [page, other]) w.on("response", async (r) => { if (r.status() >= 400) errors.push(`${r.status()} ${r.request().method()} ${new URL(r.url()).pathname} ${await r.text().catch(() => "")}`); });
+  await expect.poll(() => ownText(there.locator(".ProseMirror"))).toContain("sports hall");
   await there.getByLabel(en.mode).selectOption("suggesting");
   const p = there.locator(".ProseMirror p").first();
   await p.click();
@@ -58,7 +70,7 @@ test("a change made elsewhere arrives live; a suggestion is accepted", async ({ 
   await expect(card).toContainText("Buses leave from the central depot.");
   await card.getByRole("button", { name: en.accept }).click();
   await expect(editor(page).locator(".ProseMirror ins")).toHaveCount(0);
-  await expect(there.locator(".ProseMirror")).toContainText("Buses leave from the central depot.");
+  await expect.poll(() => ownText(there.locator(".ProseMirror"))).toContain("Buses leave from the central depot.");
   await expect(there.locator(".ProseMirror ins")).toHaveCount(0, { timeout: 10_000 });
   expect(errors).toEqual([]);
   await other.context().close();
@@ -80,7 +92,7 @@ test("a comment on a passage", async ({ page }) => {
 
 test("sent for approval, reviewed, approved", async ({ page }) => {
   await page.goto(address);
-  await expect(editor(page).locator(".ProseMirror")).toContainText("shelter");
+  await expect.poll(() => ownText(editor(page).locator(".ProseMirror"))).toContain("shelter");
   // Sending for approval is in the toolbar's More menu.
   await editor(page).getByRole("toolbar").getByRole("button", { name: en.more }).click();
   await editor(page).getByRole("menuitem", { name: en.sendForApproval }).click();

@@ -5,6 +5,9 @@
 import * as Y from "yjs";
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from "y-protocols/awareness";
 
+/** The least time between two presence sends while the cursor moves. */
+const PRESENCE_GAP = 300;
+
 const REMOTE = "remote";
 
 /** Applies an update; a broken one (from a faulty or hostile client) is skipped. */
@@ -73,6 +76,9 @@ export class Sync {
   private sending = false;
   private sinceCheckpoint = 0;
   private presenceTimer = 0;
+  /** A presence send waiting (one every PRESENCE_GAP ms while the cursor moves). */
+  private presenceWait = 0;
+  private presenceLast = 0;
   private checkpointTimer = 0;
   private closed = false;
 
@@ -95,10 +101,11 @@ export class Sync {
     this.awareness.on("update", ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
       if (origin === REMOTE) return;
       const changed = [...added, ...updated, ...removed];
-      if (changed.includes(this.doc.clientID)) this.sendPresence();
+      if (changed.includes(this.doc.clientID)) this.presenceSoon();
     });
     this.listen();
     this.presenceTimer = window.setInterval(() => this.sendPresence(), 10_000);
+    window.addEventListener("pagehide", this.flushPresence);
     this.checkpointTimer = window.setInterval(() => void this.checkpoint(), 30_000);
   }
 
@@ -214,10 +221,32 @@ export class Sync {
     else this.onSaved(true);
   }
 
-  private sendPresence(): void {
-    if (this.closed) return;
+  /** The cursor moved: sent now, or once the gap since the last is over
+   * (with the state as it is then). Every keystroke moves the cursor, and
+   * each one sent made typing a burst of requests (153 in 10 s). */
+  private presenceSoon(): void {
+    if (this.presenceWait) return;
+    const wait = Math.max(0, this.presenceLast + PRESENCE_GAP - Date.now());
+    this.presenceWait = window.setTimeout(() => {
+      this.presenceWait = 0;
+      this.sendPresence();
+    }, wait);
+  }
+
+  /** A presence send still waiting goes now (the page is being left: the
+   * others would see the cursor where it was a moment before). */
+  private readonly flushPresence = (): void => {
+    if (!this.presenceWait) return;
+    window.clearTimeout(this.presenceWait);
+    this.presenceWait = 0;
+    this.sendPresence(true);
+  };
+
+  private sendPresence(leaving = false): void {
+    if (this.closed && !leaving) return;
+    this.presenceLast = Date.now();
     const state = b64(encodeAwarenessUpdate(this.awareness, [this.doc.clientID]));
-    void fetch(`/api/v1/docs/documents/${encodeURIComponent(this.id)}/presence`, { method: "POST", headers: { "X-Requested-With": "ortus", "Content-Type": "application/json" }, body: JSON.stringify({ client: this.client, state }) }).catch(() => undefined);
+    void fetch(`/api/v1/docs/documents/${encodeURIComponent(this.id)}/presence`, { method: "POST", keepalive: leaving, headers: { "X-Requested-With": "ortus", "Content-Type": "application/json" }, body: JSON.stringify({ client: this.client, state }) }).catch(() => undefined);
   }
 
   /** The whole document up to what has been seen, with its structure. */
@@ -242,6 +271,8 @@ export class Sync {
   }
 
   close(): void {
+    this.flushPresence();
+    window.removeEventListener("pagehide", this.flushPresence);
     this.closed = true;
     window.clearInterval(this.presenceTimer);
     window.clearInterval(this.checkpointTimer);

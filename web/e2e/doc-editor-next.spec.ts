@@ -180,11 +180,23 @@ test("a bulleted list from the toolbar and from the keyboard", async ({
   await expect(text.locator("ul > li")).toHaveText(["Sandbags", "Pumps"]);
   await expect(editor(page).getByRole("status")).toHaveText(en.saved);
   await page.reload();
-  // (The editor just left may still show its cursor: text, not exact.)
-  await expect(editor(page).locator(".ProseMirror ul > li")).toContainText([
-    "Sandbags",
-    "Pumps",
-  ]);
+  // The editor just left may still show its cursor (a name label, maybe
+  // inside a word): the items' own text.
+  await expect
+    .poll(() =>
+      editor(page)
+        .locator(".ProseMirror ul > li")
+        .evaluateAll((items) =>
+          items.map((li) => {
+            const copy = li.cloneNode(true) as HTMLElement;
+            copy
+              .querySelectorAll(".ProseMirror-yjs-cursor")
+              .forEach((c) => c.remove());
+            return copy.textContent ?? "";
+          }),
+        ),
+    )
+    .toEqual(["Sandbags", "Pumps"]);
   await expect(editor(page).locator(".ProseMirror ul > li")).toHaveCount(2);
 });
 

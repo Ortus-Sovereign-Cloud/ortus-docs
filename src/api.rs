@@ -315,31 +315,57 @@ async fn presence(
 /// Event streams open per person (all documents), at most.
 const MAX_STREAMS: usize = 20;
 
-static STREAMS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+/// Each person's open streams, oldest first: an id and its "make way" flag.
+type Streams = std::collections::HashMap<String, Vec<(u64, Arc<std::sync::atomic::AtomicBool>)>>;
+
+static STREAMS: std::sync::LazyLock<std::sync::Mutex<Streams>> =
     std::sync::LazyLock::new(Default::default);
+static NEXT_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// One open stream of a person; counted while it lives.
-struct Open(String);
+struct Open {
+    user: String,
+    id: u64,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl Open {
-    fn take(user: &str) -> Option<Open> {
+    /// A new stream. At the limit the person's oldest makes way rather
+    /// than the new one being refused: a closed window's stream is only
+    /// noticed some seconds later (when a ping to it fails), and someone
+    /// going through documents quickly would be refused with all of their
+    /// streams already gone. A live window whose stream ended comes back
+    /// (an event stream reconnects).
+    fn take(user: &str) -> Open {
         let mut all = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-        let n = all.entry(user.to_string()).or_insert(0);
-        if *n >= MAX_STREAMS {
-            return None;
+        let mine = all.entry(user.to_string()).or_default();
+        while mine.len() >= MAX_STREAMS {
+            let (_, oldest) = mine.remove(0);
+            oldest.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        *n += 1;
-        Some(Open(user.to_string()))
+        let id = NEXT_STREAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        mine.push((id, ended.clone()));
+        Open {
+            user: user.to_string(),
+            id,
+            ended,
+        }
+    }
+
+    /// Made way for a newer stream of the same person.
+    fn ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
         let mut all = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = all.get_mut(&self.0) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                all.remove(&self.0);
+        if let Some(mine) = all.get_mut(&self.user) {
+            mine.retain(|(id, _)| *id != self.id);
+            if mine.is_empty() {
+                all.remove(&self.user);
             }
         }
     }
@@ -359,27 +385,22 @@ fn events(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let doc = params.get("doc").unwrap_or_default().to_string();
-    let Some(open) = Open::take(&user) else {
-        return answer(
-            request,
-            Err::<Response, _>(ApiError {
-                status: 429,
-                code: "streams",
-                message: "Too many open documents.".into(),
-            }),
-        );
-    };
+    let open = Open::take(&user);
     let (events, response) = rust_web_server::sse::SseStream::new()
         .keep_alive(Duration::from_secs(15))
         .start();
     ortus_core::runtime::io().spawn(async move {
-        let _open = open;
+        let open = open;
         let mut seq = since;
         let mut seen_presence = String::new();
         let started = store::now();
         let mut checked = started;
         let mut pinged = started;
         loop {
+            // Made way for a newer stream of this person (see Open::take).
+            if open.ended() {
+                return;
+            }
             let s = instance.store.as_ref();
             // Access is looked at again every minute.
             if store::now() - checked > 60_000 {
@@ -651,4 +672,25 @@ pub fn routes() -> Vec<Route> {
         route(Method::Post, "/docs/documents/:doc/checkpoint", "docsCheckpoint", "An editor's checkpoint: {seq, state (the merged Yjs update, base64), doc (ProseMirror JSON)}. Updates up to seq are folded in.", h_checkpoint),
         route(Method::Get, "/docs/documents/:doc/changes", "docsChanges", "The text now, and as it was in version ?since=.", h_changes),
     ]
+}
+
+#[cfg(test)]
+mod streams_tests {
+    use super::*;
+
+    #[test]
+    fn at_the_limit_the_oldest_stream_makes_way() {
+        let user = "streams-test-user";
+        let open: Vec<Open> = (0..MAX_STREAMS).map(|_| Open::take(user)).collect();
+        assert!(open.iter().all(|o| !o.ended()));
+        let newest = Open::take(user);
+        assert!(open[0].ended(), "the oldest makes way");
+        assert!(open[1..].iter().all(|o| !o.ended()) && !newest.ended());
+        let count = || STREAMS.lock().unwrap().get(user).map_or(0, Vec::len);
+        assert_eq!(MAX_STREAMS, count());
+        drop(open);
+        assert_eq!(1, count(), "closed streams leave");
+        drop(newest);
+        assert_eq!(0, count());
+    }
 }
