@@ -109,6 +109,35 @@ async fn add_comment(
             &[comment.as_str().into(), item.id.as_str().into(), thread.as_str().into(), me.id.as_str().into(), text.as_str().into(), clean(&input.quote, 300).into(), assigned.into(), now().into()],
         )
         .await?;
+    // A reply: the others in the thread hear of it.
+    if thread != comment {
+        let earlier = instance
+            .store
+            .query(
+                "SELECT DISTINCT author FROM docs_comments WHERE doc_id = $1 AND thread_id = $2 AND author <> $3",
+                &[item.id.as_str().into(), thread.as_str().into(), me.id.as_str().into()],
+            )
+            .await?;
+        for r in earlier {
+            let user = r.text(0).unwrap_or_default();
+            // Only someone who can still open the document.
+            if document(instance, user, &item.id, "view").await.is_err() {
+                continue;
+            }
+            let notice = ortus_core::notify::Notice {
+                app: "docs",
+                kind: ortus_core::notify::Kind::Update,
+                title: &format!("{} replied to your comment in {}", me.name, item.name),
+                detail: "",
+                path: &format!("/docs?doc={}&comment={thread}", item.id),
+                key: Some("reply"),
+                args: json!({"who": me.name, "what": item.name}),
+            };
+            if let Err(e) = ortus_core::notify::add(instance.store.as_ref(), user, &notice).await {
+                eprintln!("ortus: docs: telling {user} of a reply: {e}");
+            }
+        }
+    }
     list_comments(instance, &item.id)
         .await
         .map(|v| ok(&json!({ "thread": thread, "comments": v })))

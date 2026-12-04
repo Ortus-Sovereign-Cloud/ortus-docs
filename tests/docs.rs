@@ -425,6 +425,27 @@ fn two_people_edit_one_document_and_send_it_for_approval() {
             list["comments"][0]["assignedTo"],
             "{name}"
         );
+        // Marek hears Ana replied in his thread.
+        let (_, notes) = call(&client, &marek, "GET", "/notifications", None, false);
+        let reply = notes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["key"] == "reply")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            json!("ana@ministry.example"),
+            reply["args"]["who"],
+            "{name}: {notes}"
+        );
+        assert!(
+            reply["path"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with(&format!("&comment={thread}")),
+            "{name}: {notes}"
+        );
 
         // The review route: Olena, then Ana. Olena approves; Ana sends back.
         let (status, review) = call(&client, &marek, "POST", &format!("/docs/documents/{doc}/reviews"), Some(json!({"steps": [{"email": "olena@ministry.example", "title": "Logistics review"}, {"email": "ana@ministry.example", "title": "Director signs"}]}).to_string().into_bytes()), true);
