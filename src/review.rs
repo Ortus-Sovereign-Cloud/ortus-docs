@@ -224,7 +224,7 @@ pub async fn of_document(instance: &Instance, doc: &str) -> Result<Vec<Value>, A
 
 async fn review(instance: &Instance, id: &str) -> Result<Option<Value>, ApiError> {
     let s = instance.store.as_ref();
-    let rows = s.query("SELECT id, doc_id, created_by, state, version, note, created_at, case_ref, pdf_key, record_path FROM docs_reviews WHERE id = $1", &[id.into()]).await?;
+    let rows = s.query("SELECT id, doc_id, created_by, state, version, note, created_at, case_ref, pdf_key, record_path, facts FROM docs_reviews WHERE id = $1", &[id.into()]).await?;
     let Some(r) = rows.first() else {
         return Ok(None);
     };
@@ -244,6 +244,7 @@ async fn review(instance: &Instance, id: &str) -> Result<Option<Value>, ApiError
         "id": r.text(0), "doc": r.text(1), "by": name_of(instance, &by).await, "byId": by, "state": r.text(3), "version": r.int(4),
         "previousVersion": previous, "note": r.text(5), "at": r.int(6), "steps": steps,
         "case": r.text(7), "signed": r.text(8).is_some(), "record": r.text(9).filter(|p| *p != "filing"),
+        "facts": r.text(10).and_then(|f| serde_json::from_str::<Value>(f).ok()),
     })))
 }
 
@@ -268,6 +269,73 @@ struct Send {
     case: Option<String>,
     /// A chat channel told when it is filed ("flood-response").
     channel: Option<String>,
+    /// A request's facts (an invoice, leave, a purchase): shown with the
+    /// route, kept as sent.
+    facts: Option<Facts>,
+}
+
+/// What a request says beside its document.
+#[derive(Deserialize, serde::Serialize, Default)]
+struct Facts {
+    /// invoice, leave, purchase or other.
+    kind: String,
+    /// In the currency's smallest unit (cents).
+    amount: Option<i64>,
+    currency: Option<String>,
+    cost_code: Option<String>,
+    supplier: Option<String>,
+    /// Leave: from and to (ms).
+    from: Option<i64>,
+    to: Option<i64>,
+    /// A Drive item, by id, with its name.
+    attachment: Option<String>,
+    attachment_name: Option<String>,
+}
+
+impl Facts {
+    /// Cleaned, or refused.
+    fn checked(mut self) -> Result<Self, ApiError> {
+        if !matches!(
+            self.kind.as_str(),
+            "invoice" | "leave" | "purchase" | "other"
+        ) {
+            return Err(ApiError::bad_request(
+                "A request is an invoice, leave, a purchase or other.",
+            ));
+        }
+        if self
+            .amount
+            .is_some_and(|a| !(0..=1_000_000_000_000).contains(&a))
+        {
+            return Err(ApiError::bad_request("The amount is not right."));
+        }
+        if let Some(c) = &self.currency {
+            if c.len() != 3 || !c.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(ApiError::bad_request("A currency is three letters (EUR)."));
+            }
+            self.currency = Some(c.to_ascii_uppercase());
+        }
+        if matches!((self.from, self.to), (Some(f), Some(t)) if t < f) {
+            return Err(ApiError::bad_request("The end is after the start."));
+        }
+        self.cost_code = self
+            .cost_code
+            .map(|c| clean(&c, 40))
+            .filter(|c| !c.is_empty());
+        self.supplier = self
+            .supplier
+            .map(|c| clean(&c, 100))
+            .filter(|c| !c.is_empty());
+        self.attachment = self
+            .attachment
+            .map(|c| clean(&c, 64))
+            .filter(|c| !c.is_empty());
+        self.attachment_name = self
+            .attachment_name
+            .map(|c| clean(&c, 200))
+            .filter(|c| !c.is_empty());
+        Ok(self)
+    }
 }
 
 /// Sends a document for approval: a version is named, and the first
@@ -348,6 +416,10 @@ async fn send(
     if signs && signing(instance).await.is_none() {
         return Err(ApiError::not_installed("approvals"));
     }
+    let facts = match input.facts {
+        Some(f) => Some(serde_json::to_string(&f.checked()?).unwrap_or_default()),
+        None => None,
+    };
     let version = store::add_version(s, &item.id, &me.id, "Sent for approval").await?;
     let review = id("r");
     // A route that signs or files works on a PDF of the version sent,
@@ -379,8 +451,8 @@ async fn send(
     };
     let mut tx = s.begin().await?;
     tx.execute(
-        "INSERT INTO docs_reviews (id, doc_id, created_by, state, version, note, created_at, case_ref, pdf_key, channel) VALUES ($1, $2, $3, 'open', $4, $5, $6, $7, $8, $9)",
-        &[review.as_str().into(), item.id.as_str().into(), me.id.as_str().into(), version.into(), clean(&input.note, 1000).into(), now().into(), case.clone().into(), pdf_key.clone().into(), input.channel.as_deref().map(|c| clean(c.trim_start_matches('#'), 80)).filter(|c| !c.is_empty()).into()],
+        "INSERT INTO docs_reviews (id, doc_id, created_by, state, version, note, created_at, case_ref, pdf_key, channel, facts) VALUES ($1, $2, $3, 'open', $4, $5, $6, $7, $8, $9, $10)",
+        &[review.as_str().into(), item.id.as_str().into(), me.id.as_str().into(), version.into(), clean(&input.note, 1000).into(), now().into(), case.clone().into(), pdf_key.clone().into(), input.channel.as_deref().map(|c| clean(c.trim_start_matches('#'), 80)).filter(|c| !c.is_empty()).into(), facts.into()],
     )
     .await?;
     for (n, (step, user)) in input.steps.iter().zip(&people).enumerate() {
@@ -910,6 +982,97 @@ async fn review_pdf(
 }
 
 /// Reviews where it is the person's turn, and their own documents out for approval.
+/// Routes one sent (newest first), or ones one decided in, with the
+/// document's name where one may still open it.
+async fn listed(
+    request: &Request,
+    instance: &Arc<Instance>,
+    sql: &str,
+) -> Result<Response, ApiError> {
+    let me = signed(request, instance).await?;
+    let s = instance.store.as_ref();
+    let mut out = Vec::new();
+    for r in s.query(sql, &[me.id.as_str().into()]).await? {
+        if let Some(mut v) = review(instance, r.text(0).unwrap_or_default()).await? {
+            if let Ok(item) = document(
+                instance,
+                &me.id,
+                v["doc"].as_str().unwrap_or_default(),
+                "view",
+            )
+            .await
+            {
+                v["name"] = json!(item.name);
+                out.push(v);
+            }
+        }
+    }
+    Ok(ok(&json!({ "reviews": out })))
+}
+
+async fn sent(request: &Request, instance: &Arc<Instance>) -> Result<Response, ApiError> {
+    listed(
+        request,
+        instance,
+        "SELECT id FROM docs_reviews WHERE created_by = $1 ORDER BY created_at DESC LIMIT 50",
+    )
+    .await
+}
+
+async fn decided(request: &Request, instance: &Arc<Instance>) -> Result<Response, ApiError> {
+    listed(request, instance, "SELECT r.id FROM docs_reviews r JOIN docs_review_steps st ON st.review_id = r.id WHERE st.user_id = $1 AND st.decided_at IS NOT NULL GROUP BY r.id ORDER BY MAX(st.decided_at) DESC LIMIT 50").await
+}
+
+#[derive(Deserialize)]
+struct Question {
+    text: String,
+}
+
+/// Someone in the route asks the person who sent it a question: a comment
+/// thread on the document, for them, and they are told.
+async fn ask(
+    request: &Request,
+    params: &PathParams,
+    instance: &Arc<Instance>,
+) -> Result<Response, ApiError> {
+    let me = signed(request, instance).await?;
+    let input: Question = body(request)?;
+    let text = clean(&input.text, 5000);
+    if text.is_empty() {
+        return Err(ApiError::bad_request("A question says something."));
+    }
+    let id_ = params.get("review").unwrap_or_default();
+    let s = instance.store.as_ref();
+    let rows = s.query("SELECT r.doc_id, r.created_by FROM docs_reviews r JOIN docs_review_steps st ON st.review_id = r.id WHERE r.id = $1 AND st.user_id = $2", &[id_.into(), me.id.as_str().into()]).await?;
+    let Some(r) = rows.first() else {
+        return Err(ApiError::not_found("There is no such route of yours."));
+    };
+    let (doc, by) = (
+        r.text(0).unwrap_or_default().to_string(),
+        r.text(1).unwrap_or_default().to_string(),
+    );
+    let item = document(instance, &me.id, &doc, "view").await?;
+    let comment = id("c");
+    s.execute(
+        "INSERT INTO docs_comments (id, doc_id, thread_id, author, body, quote, assigned_to, resolved, created_at) VALUES ($1, $2, $3, $4, $5, '', $6, 0, $7)",
+        &[comment.as_str().into(), doc.as_str().into(), comment.as_str().into(), me.id.as_str().into(), text.as_str().into(), by.as_str().into(), now().into()],
+    )
+    .await?;
+    if by != me.id {
+        let notice = ortus_core::notify::Notice {
+            app: "docs",
+            kind: ortus_core::notify::Kind::Mention,
+            title: &format!("{} asks about {}", me.name, item.name),
+            detail: "",
+            path: &format!("/docs?doc={doc}&comment={comment}"),
+            key: Some("question"),
+            args: json!({"who": me.name, "what": item.name}),
+        };
+        let _ = ortus_core::notify::add(s, &by, &notice).await;
+    }
+    Ok(ok(&json!({ "thread": comment })))
+}
+
 async fn mine(request: &Request, instance: &Arc<Instance>) -> Result<Response, ApiError> {
     let me = signed(request, instance).await?;
     let s = instance.store.as_ref();
@@ -930,10 +1093,29 @@ with_params!(h_comments, comments);
 with_params!(h_resolve, resolve);
 with_params!(h_send, send);
 with_params!(h_decide, decide);
+with_params!(h_ask, ask);
 with_params!(h_get_review, get_review);
 with_params!(h_cancel, cancel);
 with_params!(h_review_document, review_document);
 with_params!(h_review_pdf, review_pdf);
+
+fn h_sent(
+    request: Request,
+    _: PathParams,
+    _: ConnectionInfo,
+    instance: Arc<Instance>,
+) -> BoxFuture<'static, Response> {
+    Box::pin(async move { answer(&request, sent(&request, &instance).await) })
+}
+
+fn h_decided(
+    request: Request,
+    _: PathParams,
+    _: ConnectionInfo,
+    instance: Arc<Instance>,
+) -> BoxFuture<'static, Response> {
+    Box::pin(async move { answer(&request, decided(&request, &instance).await) })
+}
 
 fn h_mine(
     request: Request,
@@ -961,6 +1143,9 @@ pub fn routes() -> Vec<Route> {
         route(Method::Post, "/docs/documents/:doc/comments/:thread/resolve", "docsResolve", "Mark a thread resolved.", h_resolve),
         route(Method::Post, "/docs/documents/:doc/reviews", "docsSendForApproval", "Send for approval: {steps: [{email, title, dueAt, kind: approve|sign}], note, case}. A version is named; a route that signs works on a PDF of it, filed to the case when everyone has signed.", h_send),
         route(Method::Get, "/docs/reviews/mine", "docsMyReviews", "Reviews where it is one's turn.", h_mine),
+        route(Method::Get, "/docs/reviews/sent", "docsSentReviews", "Routes one sent, newest first (with a request's facts).", h_sent),
+        route(Method::Get, "/docs/reviews/decided", "docsDecidedReviews", "Routes one has decided in, newest first.", h_decided),
+        route(Method::Post, "/docs/reviews/:review/questions", "docsAskAboutReview", "Someone in the route asks the person who sent it: {text}; a comment thread for them, and they are told.", h_ask),
         route(Method::Get, "/docs/reviews/:review", "docsReview", "A review with its steps.", h_get_review),
         route(Method::Post, "/docs/reviews/:review/decide", "docsDecide", "The person whose turn it is: {approve, comment, password}. Sending back needs a comment; signing needs a sign-in in the last ten minutes or the password.", h_decide),
         route(Method::Post, "/docs/reviews/:review/cancel", "docsReviewCancel", "An editor withdraws a route still open.", h_cancel),

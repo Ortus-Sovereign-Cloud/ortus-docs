@@ -448,9 +448,51 @@ fn two_people_edit_one_document_and_send_it_for_approval() {
         );
 
         // The review route: Olena, then Ana. Olena approves; Ana sends back.
-        let (status, review) = call(&client, &marek, "POST", &format!("/docs/documents/{doc}/reviews"), Some(json!({"steps": [{"email": "olena@ministry.example", "title": "Logistics review"}, {"email": "ana@ministry.example", "title": "Director signs"}]}).to_string().into_bytes()), true);
+        let (status, review) = call(&client, &marek, "POST", &format!("/docs/documents/{doc}/reviews"), Some(json!({"steps": [{"email": "olena@ministry.example", "title": "Logistics review"}, {"email": "ana@ministry.example", "title": "Director signs"}], "facts": {"kind": "purchase", "amount": 1_840_000, "currency": "eur", "cost_code": "FR-26", "supplier": "Kreska Print"}}).to_string().into_bytes()), true);
         assert_eq!(200, status, "{name}: {review}");
         let rid = review["id"].as_str().unwrap().to_string();
+        // A request's facts ride with the route, as sent.
+        assert_eq!(
+            json!({"kind": "purchase", "amount": 1_840_000, "currency": "EUR", "cost_code": "FR-26", "supplier": "Kreska Print", "from": null, "to": null, "attachment": null, "attachment_name": null}),
+            review["facts"],
+            "{name}: {review}"
+        );
+        let (_, sent) = call(&client, &marek, "GET", "/docs/reviews/sent", None, false);
+        assert_eq!(json!(rid), sent["reviews"][0]["id"], "{name}: {sent}");
+        assert_eq!(json!("FR-26"), sent["reviews"][0]["facts"]["cost_code"]);
+        // Olena asks Marek a question: a thread for him, and he is told.
+        let (status, asked) = call(
+            &client,
+            &olena,
+            "POST",
+            &format!("/docs/reviews/{rid}/questions"),
+            Some(
+                json!({"text": "Is this the second batch?"})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            true,
+        );
+        assert_eq!(200, status, "{name}: {asked}");
+        let (_, his) = call(&client, &marek, "GET", "/notifications", None, false);
+        assert!(
+            his["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["key"] == "question"),
+            "{name}: {his}"
+        );
+        // Only someone in the route asks.
+        let (status, _) = call(
+            &client,
+            &marek,
+            "POST",
+            &format!("/docs/reviews/{rid}/questions"),
+            Some(json!({"text": "x"}).to_string().into_bytes()),
+            true,
+        );
+        assert_eq!(404, status, "{name}");
         let (_, waiting) = call(&client, &olena, "GET", "/docs/reviews/mine", None, false);
         // Today (core's start page): her turn to approve; Ana's open
         // comment; the document Marek edited.
@@ -539,6 +581,9 @@ fn two_people_edit_one_document_and_send_it_for_approval() {
             ),
             "{name}"
         );
+        // Olena's decided list has it now.
+        let (_, decided) = call(&client, &olena, "GET", "/docs/reviews/decided", None, false);
+        assert_eq!(json!(rid), decided["reviews"][0]["id"], "{name}: {decided}");
         let (_, anas) = call(&client, &ana, "GET", "/notifications", None, false);
         assert!(
             anas["items"]

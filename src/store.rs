@@ -117,6 +117,11 @@ pub const MIGRATIONS: &[Migration] = &[
     {{postgres}} CREATE TRIGGER docs_updates_wake AFTER INSERT ON docs_updates FOR EACH STATEMENT EXECUTE FUNCTION docs_wake();
     {{postgres}} CREATE TRIGGER docs_presence_wake AFTER INSERT OR DELETE ON docs_presence FOR EACH STATEMENT EXECUTE FUNCTION docs_wake()",
     },
+    Migration {
+        version: 7,
+        name: "a request's facts on its route",
+        sql: "ALTER TABLE docs_reviews ADD COLUMN facts TEXT",
+    },
 ];
 
 /// An update larger than this is refused.
